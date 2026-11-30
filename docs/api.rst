@@ -91,9 +91,38 @@ are *trusted*, and may show dynamic output as soon as they're loaded. See
 
    .. automethod:: check_signature
 
+   .. automethod:: trusted_cell_ids
+
    .. automethod:: mark_cells
 
    .. automethod:: check_cells
+
+Scoped signatures
+*****************
+
+``sign``, ``unsign`` and ``check_signature`` accept an optional ``scope``
+keyword argument, and :meth:`~NotebookNotary.trusted_cell_ids` looks up trust
+within a scope. Scopes are non-empty strings (for example, a project
+identifier) that isolate sets of signed notebooks from each other.
+
+Scoped signing only accepts valid nbformat 4.5 notebooks whose cells all have
+unique ids; invalid notebooks raise ``ValueError`` and are never repaired. A
+code cell is trusted in a scope when a signed version in that scope has the
+same top-level (non-``cells``) notebook content and the same cells from the
+start of the notebook up to and including that cell. This keeps the prefix of
+a notebook trusted after later cells are edited.
+
+The top-level ``metadata.signature``, ``metadata.orig_nbformat`` and
+``metadata.orig_nbformat_minor`` fields and each cell's
+``metadata.trusted`` field are ignored when matching signatures; dictionary
+key order is ignored as well, while values, types and list order are
+significant.
+
+:func:`nbformat.read` and :func:`nbformat.reads` accept ``notary`` and
+``scope`` keyword arguments. When both are given (only together, and only with
+``as_version=nbformat.NO_CONVERT``), every code cell's ``metadata.trusted``
+flag is reset from the scope's signed versions: trusted cells are marked
+``True`` and all other code cells ``False``.
 
 .. _pluggable_signature_store:
 

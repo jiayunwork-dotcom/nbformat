@@ -4,6 +4,21 @@
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## 5.11.0
+
+### Enhancements made
+
+- Add scoped notebook signatures: `NotebookNotary.sign`, `unsign` and
+  `check_signature` now take an optional `scope` keyword, and new
+  `NotebookNotary.trusted_cell_ids` returns the code cells still backed by a
+  signed prefix within a scope. Scoped signatures only accept valid nbformat
+  4.5 notebooks (missing or duplicate cell ids raise `ValueError`), store only
+  HMAC digests in the SQLite database (never notebook content or outputs), and
+  remain consistent across reopened databases and interleaved notary
+  instances. `nbformat.read` and `nbformat.reads` accept `notary` and `scope`
+  keyword arguments to reset every code cell's `metadata.trusted` flag while
+  reading.
+
 ## 5.10.4
 
 ([Full Changelog](https://github.com/jupyter/nbformat/compare/v5.10.3...be5ff0a81d544238599b9df4fcefa19e235a8898))

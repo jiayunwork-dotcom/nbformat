@@ -7,6 +7,7 @@ Use this module to read or write notebook files as particular nbformat versions.
 # Distributed under the terms of the Modified BSD License.
 from __future__ import annotations
 
+import warnings as stdlib_warnings
 from pathlib import Path
 
 from traitlets.log import get_logger
@@ -83,13 +84,40 @@ def reads(s, as_version, capture_validation_error=None, **kwargs):
         If provided, a key of "ValidationError" with a
         value of the ValidationError instance will be added
         to the dictionary.
+    notary : NotebookNotary, optional
+        A notary used to mark code cells as trusted while reading. Must be
+        passed together with ``scope`` and only with ``as_version=NO_CONVERT``.
+    scope : str, optional
+        Non-empty trust scope. When given together with ``notary``, every code
+        cell's ``metadata.trusted`` is reset from the signed versions recorded
+        for the scope: trusted cells are marked ``True``, all others ``False``.
 
     Returns
     -------
     nb : NotebookNode
         The notebook that was read.
     """
+    notary = kwargs.pop("notary", None)
+    scope = kwargs.pop("scope", None)
+    if (notary is None) != (scope is None):
+        msg = "notary and scope must be provided together."
+        raise ValueError(msg)
+    if notary is not None and as_version is not NO_CONVERT:
+        msg = "Scoped trust can only be applied when reading with as_version=NO_CONVERT."
+        raise ValueError(msg)
+
     nb = reader.reads(s, **kwargs)
+    if notary is not None:
+        # Scoped reads never repair invalid notebooks: validate strictly
+        # before the regular read pipeline can normalize missing or
+        # duplicate cell ids, and surface any problem as a ValueError.
+        try:
+            with stdlib_warnings.catch_warnings():
+                stdlib_warnings.simplefilter("ignore")
+                validate(nb, repair_duplicate_cell_ids=False)
+        except ValidationError as exc:
+            msg = f"Notebook is not valid for scoped signing: {exc.message}"
+            raise ValueError(msg) from exc
     if as_version is not NO_CONVERT:
         nb = convert(nb, as_version)
     try:
@@ -98,6 +126,8 @@ def reads(s, as_version, capture_validation_error=None, **kwargs):
         get_logger().error("Notebook JSON is invalid: %s", e)
         if isinstance(capture_validation_error, dict):
             capture_validation_error["ValidationError"] = e
+    if notary is not None:
+        nb = notary._mark_scoped_cells(nb, scope)
     return nb
 
 
@@ -158,6 +188,13 @@ def read(fp, as_version, capture_validation_error=None, **kwargs):
         If provided, a key of "ValidationError" with a
         value of the ValidationError instance will be added
         to the dictionary.
+    notary : NotebookNotary, optional
+        A notary used to mark code cells as trusted while reading. Must be
+        passed together with ``scope`` and only with ``as_version=NO_CONVERT``.
+    scope : str, optional
+        Non-empty trust scope. When given together with ``notary``, every code
+        cell's ``metadata.trusted`` is reset from the signed versions recorded
+        for the scope: trusted cells are marked ``True``, all others ``False``.
 
     Returns
     -------

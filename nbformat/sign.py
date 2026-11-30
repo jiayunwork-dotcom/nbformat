@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
 import sys
 import typing as t
 from collections import OrderedDict
@@ -42,6 +44,8 @@ from traitlets import Any, Bool, Bytes, Callable, Enum, Instance, Integer, Unico
 from traitlets.config import LoggingConfigurable, MultipleInstanceError
 
 from . import NO_CONVERT, __version__, read, reads
+from .validator import ValidationError as NotebookValidationError
+from .validator import isvalid
 
 algorithms_set = hashlib.algorithms_guaranteed
 # The shake algorithms in are not compatible with hmac
@@ -79,6 +83,41 @@ class SignatureStore:
         If the store maintains any open connections (e.g. to a database),
         they should be closed.
         """
+
+    def store_scope_signatures(self, scope, prefix_digests, digest, algorithm):
+        """Store a signed notebook version and its trusted prefixes for a scope.
+
+        Parameters
+        ----------
+        scope : str
+            The scope in which the version is signed.
+        prefix_digests : list[str]
+            One digest per code cell, covering the notebook up to and
+            including that cell.
+        digest : str
+            The digest of the complete notebook.
+        algorithm : str
+            The hash algorithm used to compute the digests.
+
+        Should not raise if the same version is already stored.
+        """
+        raise NotImplementedError
+
+    def remove_scope_signature(self, scope, digest, algorithm):
+        """Remove a signed notebook version (and its prefixes) from a scope.
+
+        Only the version with exactly this content is removed.
+        Should not raise if the version is not stored.
+        """
+        raise NotImplementedError
+
+    def check_scope_signature(self, scope, digest, algorithm):
+        """Return True if a complete-notebook digest is signed for the scope."""
+        raise NotImplementedError
+
+    def scope_prefix_digests(self, scope, prefix_digests, algorithm):
+        """Return the subset of ``prefix_digests`` with a signed prefix match."""
+        raise NotImplementedError
 
 
 class MemorySignatureStore(SignatureStore):
@@ -147,13 +186,37 @@ class SQLiteSignatureStore(SignatureStore, LoggingConfigurable):
         if self.db is not None:
             self.db.close()
 
+    @contextmanager
+    def _immediate_transaction(self):
+        """Open a serialized write transaction.
+
+        ``BEGIN IMMEDIATE`` acquires the database write lock up front, so
+        interleaved sign/unsign operations from several notary instances on
+        the same database file can only be observed in some serial order.
+        """
+        if self.db is None:
+            yield
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except Exception:
+            self.db.rollback()
+            raise
+        else:
+            self.db.commit()
+
     def _connect_db(self, db_file):
         kwargs: dict[str, t.Any] = {
-            "detect_types": sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES
+            "detect_types": sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES,
+            # Wait for locks held by other notary instances instead of failing
+            # immediately, so interleaved operations serialize cleanly.
+            "timeout": 30,
         }
         db = None
         try:
             db = sqlite3.connect(db_file, **kwargs)
+            db.execute("PRAGMA busy_timeout = 30000")
             self.init_db(db)
         except (sqlite3.DatabaseError, sqlite3.OperationalError):
             if db_file != ":memory:":
@@ -171,6 +234,7 @@ class SQLiteSignatureStore(SignatureStore, LoggingConfigurable):
                 try:
                     Path(db_file).rename(old_db_location)
                     db = sqlite3.connect(db_file, **kwargs)
+                    db.execute("PRAGMA busy_timeout = 30000")
                     self.init_db(db)
                 except (sqlite3.DatabaseError, sqlite3.OperationalError, OSError):
                     if db is not None:
@@ -183,6 +247,7 @@ class SQLiteSignatureStore(SignatureStore, LoggingConfigurable):
                     )
                     self.db_file = ":memory:"
                     db = sqlite3.connect(":memory:", **kwargs)
+                    db.execute("PRAGMA busy_timeout = 30000")
                     self.init_db(db)
             else:
                 raise
@@ -204,6 +269,35 @@ class SQLiteSignatureStore(SignatureStore, LoggingConfigurable):
         db.execute(
             """
             CREATE INDEX IF NOT EXISTS algosig ON nbsignatures(algorithm, signature)
+            """
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS nbscope_signatures
+            (
+                id integer PRIMARY KEY AUTOINCREMENT,
+                scope text NOT NULL,
+                algorithm text NOT NULL,
+                signature text NOT NULL,
+                last_seen timestamp,
+                UNIQUE (scope, algorithm, signature)
+            )"""
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS nbscope_prefixes
+            (
+                id integer PRIMARY KEY AUTOINCREMENT,
+                signature_id integer NOT NULL,
+                prefix_index integer NOT NULL,
+                prefix_signature text NOT NULL,
+                FOREIGN KEY(signature_id) REFERENCES nbscope_signatures(id) ON DELETE CASCADE
+            )"""
+        )
+        db.execute(
+            """
+            CREATE INDEX IF NOT EXISTS scopeprefix
+            ON nbscope_prefixes(prefix_signature)
             """
         )
         db.commit()
@@ -280,6 +374,116 @@ class SQLiteSignatureStore(SignatureStore, LoggingConfigurable):
             (max(int(0.75 * self.cache_size), 1),),
         )
 
+    def store_scope_signatures(self, scope, prefix_digests, digest, algorithm):
+        """Store a scoped notebook version and its trusted prefixes.
+
+        Re-signing an identical version is a no-op: at most one row per
+        ``(scope, algorithm, signature)`` is ever stored.
+        """
+        if self.db is None:
+            return
+        with self._immediate_transaction():
+            cur = self.db.execute(
+                """
+                INSERT OR IGNORE INTO nbscope_signatures
+                    (scope, algorithm, signature, last_seen)
+                VALUES (?, ?, ?, ?)
+                """,
+                (scope, algorithm, digest, datetime.now(tz=timezone.utc)),
+            )
+            if cur.rowcount == 0:
+                # The same version is already stored in this scope; keep a
+                # single record and do not duplicate its prefixes.
+                return
+            row = self.db.execute(
+                """
+                SELECT id FROM nbscope_signatures
+                WHERE scope = ? AND algorithm = ? AND signature = ?
+                """,
+                (scope, algorithm, digest),
+            ).fetchone()
+            signature_id = row[0]
+            self.db.executemany(
+                """
+                INSERT INTO nbscope_prefixes
+                    (signature_id, prefix_index, prefix_signature)
+                VALUES (?, ?, ?)
+                """,
+                [
+                    (signature_id, index, prefix_digest)
+                    for index, prefix_digest in enumerate(prefix_digests)
+                ],
+            )
+
+    def remove_scope_signature(self, scope, digest, algorithm):
+        """Remove one scoped notebook version and its prefixes.
+
+        Only the version with exactly this digest is affected; other signed
+        versions, including versions that share trusted prefixes, are kept.
+        Does not raise if the version is not stored.
+        """
+        if self.db is None:
+            return
+        with self._immediate_transaction():
+            row = self.db.execute(
+                """
+                SELECT id FROM nbscope_signatures
+                WHERE scope = ? AND algorithm = ? AND signature = ?
+                """,
+                (scope, algorithm, digest),
+            ).fetchone()
+            if row is None:
+                return
+            (signature_id,) = row
+            self.db.execute(
+                "DELETE FROM nbscope_prefixes WHERE signature_id = ?",
+                (signature_id,),
+            )
+            self.db.execute(
+                "DELETE FROM nbscope_signatures WHERE id = ?",
+                (signature_id,),
+            )
+
+    def check_scope_signature(self, scope, digest, algorithm):
+        """Check whether a complete notebook version is signed in a scope."""
+        if self.db is None:
+            return False
+        row = self.db.execute(
+            """
+            SELECT id FROM nbscope_signatures
+            WHERE scope = ? AND algorithm = ? AND signature = ?
+            """,
+            (scope, algorithm, digest),
+        ).fetchone()
+        return row is not None
+
+    def scope_prefix_digests(self, scope, prefix_digests, algorithm):
+        """Return the given prefix digests that back a still-signed version.
+
+        A prefix counts when at least one signed version in ``scope`` whose
+        algorithm matches records it. Digests are returned in the order in
+        which they were requested.
+        """
+        if self.db is None or not prefix_digests:
+            return []
+        # The placeholders are generated ``?`` marks only; no user-provided
+        # text ever enters the SQL string itself.
+        placeholders = ",".join("?" for _ in prefix_digests)
+        query = f"""
+            SELECT DISTINCT p.prefix_signature
+            FROM nbscope_prefixes AS p
+            JOIN nbscope_signatures AS s ON s.id = p.signature_id
+            WHERE s.scope = ?
+              AND s.algorithm = ?
+              AND p.prefix_signature IN ({placeholders})
+            """  # noqa: S608
+        rows = self.db.execute(
+            query,
+            (scope, algorithm, *prefix_digests),
+        ).fetchall()
+        known = {row[0] for row in rows}
+        return [digest for digest in prefix_digests if digest in known]
+
 
 def yield_everything(obj):
     """Yield every item in a container as bytes
@@ -330,6 +534,122 @@ def signature_removed(nb):
     finally:
         if save_signature is not None:
             nb["metadata"]["signature"] = save_signature
+
+
+# Notebook metadata fields that never participate in scoped signature matching.
+_SCOPE_IGNORED_METADATA = ("signature", "orig_nbformat", "orig_nbformat_minor")
+
+# nbformat v4.5 cell identifiers are non-empty strings of at most 64
+# characters from ``[a-zA-Z0-9-_]`` (see nbformat.v4.5.schema.json).
+_CELL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9-_]{1,64}$")
+
+
+def _canonical_json(obj):
+    """Serialize a JSON-compatible object to canonical bytes.
+
+    Dictionary key order is ignored (keys are sorted), while values, types
+    and the order of list elements are preserved.
+    """
+    return json.dumps(
+        obj,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _framed(value):
+    """Length-prefix canonical bytes so concatenated fields stay unambiguous."""
+    payload = value if isinstance(value, bytes) else _canonical_json(value)
+    return len(payload).to_bytes(8, "big") + payload
+
+
+def _canonical_cell(cell):
+    """Canonical form of one cell, ignoring ``cell.metadata.trusted``."""
+    cell = dict(cell)
+    metadata = cell.get("metadata")
+    if isinstance(metadata, dict) and "trusted" in metadata:
+        metadata = {key: value for key, value in metadata.items() if key != "trusted"}
+        cell["metadata"] = metadata
+    return _canonical_json(cell)
+
+
+def _canonical_scoped_notebook(nb):
+    """Canonical top-level form of a notebook for scoped signing.
+
+    Only the top-level fields other than ``cells`` are included, with the
+    notebook-level ``signature``, ``orig_nbformat`` and
+    ``orig_nbformat_minor`` metadata ignored. Cells are handled separately so
+    each cell's content is canonicalized at most once per signing operation.
+    """
+    content = {key: value for key, value in nb.items() if key != "cells"}
+    metadata = content.get("metadata")
+    if isinstance(metadata, dict):
+        content["metadata"] = {
+            key: value for key, value in metadata.items() if key not in _SCOPE_IGNORED_METADATA
+        }
+    return _canonical_json(content)
+
+
+def _validate_scoped_nb(nb):
+    """Validate a notebook for the scoped trust API.
+
+    Only nbformat 4.5 notebooks are accepted, and every cell must carry a
+    valid, unique id. Invalid notebooks raise ``ValueError``; the notebook is
+    never repaired.
+    """
+    if not isinstance(nb, dict) or nb.get("nbformat") != 4 or nb.get("nbformat_minor") != 5:
+        msg = "Scoped notebook signatures are only supported for nbformat 4.5 notebooks."
+        raise ValueError(msg)
+
+    cells = nb.get("cells")
+    if not isinstance(cells, list):
+        msg = "Invalid 4.5 notebook: missing 'cells' list."
+        raise ValueError(msg)
+
+    seen_ids = set()
+    for index, cell in enumerate(cells):
+        if not isinstance(cell, dict):
+            msg = f"Invalid 4.5 notebook: cell {index} is not an object."
+            raise ValueError(msg)
+        cell_id = cell.get("id")
+        if not isinstance(cell_id, str) or not _CELL_ID_PATTERN.fullmatch(cell_id):
+            msg = f"Invalid 4.5 notebook: cell {index} is missing a valid id."
+            raise ValueError(msg)
+        if cell_id in seen_ids:
+            msg = f"Invalid 4.5 notebook: duplicate cell id {cell_id!r}."
+            raise ValueError(msg)
+        seen_ids.add(cell_id)
+
+    try:
+        valid = isvalid(nb, version=4, version_minor=5)
+    except NotebookValidationError as exc:
+        msg = f"Invalid 4.5 notebook: {exc.message}"
+        raise ValueError(msg) from exc
+    if not valid:
+        msg = "Invalid 4.5 notebook: schema validation failed."
+        raise ValueError(msg)
+
+
+def _compute_scoped_digests(nb, secret, digestmod, scope):
+    """Compute the full-notebook digest and one digest per code cell.
+
+    The top-level content is hashed once, and each cell is canonicalized and
+    fed to the HMAC exactly once, so prefix digests are produced incrementally
+    without re-reading any cell content.
+    """
+    hmac = HMAC(secret, digestmod=digestmod)
+    hmac.update(_framed(b"nbformat-scoped-v1"))
+    hmac.update(_framed(scope))
+    hmac.update(_framed(_canonical_scoped_notebook(nb)))
+
+    prefix_digests = []
+    for cell in nb["cells"]:
+        hmac.update(_framed(_canonical_cell(cell)))
+        if cell["cell_type"] == "code":
+            prefix_digests.append(hmac.copy().hexdigest())
+
+    return prefix_digests, hmac.hexdigest()
 
 
 class NotebookNotary(LoggingConfigurable):
@@ -450,7 +770,7 @@ class NotebookNotary(LoggingConfigurable):
 
         return hmac.hexdigest()
 
-    def check_signature(self, nb):
+    def check_signature(self, nb, scope=None):
         """Check a notebook's stored signature
 
         If a signature is stored in the notebook's metadata,
@@ -463,29 +783,143 @@ class NotebookNotary(LoggingConfigurable):
         - the stored scheme matches the requested scheme
         - the requested scheme is available from hashlib
         - the computed hash from notebook_signature matches the stored hash
+
+        When ``scope`` is given, the notebook must be a valid nbformat 4.5
+        notebook and the check is performed against the versions signed in
+        that scope: the full notebook content must match a signed version.
         """
+        if scope is not None:
+            scope = self._validate_scope(scope)
+            nb = self._prepare_scoped_nb(nb)
+            _, signature = _compute_scoped_digests(nb, self.secret, self.digestmod, scope)
+            return self.store.check_scope_signature(scope, signature, self.algorithm)
+
         if nb.nbformat < 3:
             return False
         signature = self.compute_signature(nb)
         return self.store.check_signature(signature, self.algorithm)
 
-    def sign(self, nb):
+    def sign(self, nb, scope=None):
         """Sign a notebook, indicating that its output is trusted on this machine
 
-        Stores hash algorithm and hmac digest in a local database of trusted notebooks.
+        Stores hash algorithm and hmac digest in a local database of trusted
+        notebooks.
+
+        When ``scope`` is given, the notebook must be a valid nbformat 4.5
+        notebook. The complete version and the digest of every code-cell
+        prefix (the top-level content plus all cells up to and including that
+        cell) are stored for the scope, so that unchanged prefixes remain
+        trusted after later cells are edited. Signing the same version again
+        does not create a second record.
         """
+        if scope is not None:
+            scope = self._validate_scope(scope)
+            nb = self._prepare_scoped_nb(nb)
+            prefix_digests, signature = _compute_scoped_digests(
+                nb, self.secret, self.digestmod, scope
+            )
+            self.store.store_scope_signatures(scope, prefix_digests, signature, self.algorithm)
+            return
+
         if nb.nbformat < 3:
             return
         signature = self.compute_signature(nb)
         self.store.store_signature(signature, self.algorithm)
 
-    def unsign(self, nb):
+    def unsign(self, nb, scope=None):
         """Ensure that a notebook is untrusted
 
         by removing its signature from the trusted database, if present.
+
+        When ``scope`` is given, only the signed version whose content is
+        identical to this notebook is removed. Other signed versions in the
+        scope, including versions that share trusted prefixes with this one,
+        are left untouched. If no such version exists the database is
+        unchanged.
         """
+        if scope is not None:
+            scope = self._validate_scope(scope)
+            nb = self._prepare_scoped_nb(nb)
+            _, signature = _compute_scoped_digests(nb, self.secret, self.digestmod, scope)
+            self.store.remove_scope_signature(scope, signature, self.algorithm)
+            return
+
         signature = self.compute_signature(nb)
         self.store.remove_signature(signature, self.algorithm)
+
+    def trusted_cell_ids(self, nb, *, scope):
+        """Return the ids of the trusted code cells, in notebook order.
+
+        A code cell is trusted within ``scope`` when some validly signed
+        version in that scope has identical top-level (non-``cells``)
+        content and identical cells from the beginning of the notebook up to
+        and including that cell. Cells after an untrusted prefix can still be
+        trusted if another signed version supports their prefix.
+
+        Parameters
+        ----------
+        nb : NotebookNode
+            A valid nbformat 4.5 notebook.
+        scope : str
+            Non-empty scope in which to look up signed versions.
+
+        Returns
+        -------
+        list[str]
+            The ``id`` of each trusted code cell, in the order in which the
+            cells appear in the notebook.
+
+        Raises
+        ------
+        ValueError
+            If ``scope`` is not a non-empty string, the notebook is not a
+            valid 4.5 notebook, a cell id is missing or duplicated, or the
+            signature store cannot hold scoped signatures.
+        """
+        scope = self._validate_scope(scope)
+        nb = self._prepare_scoped_nb(nb)
+        prefix_digests, _ = _compute_scoped_digests(nb, self.secret, self.digestmod, scope)
+        trusted_digests = set(
+            self.store.scope_prefix_digests(scope, prefix_digests, self.algorithm)
+        )
+        code_cells = (cell for cell in nb["cells"] if cell["cell_type"] == "code")
+        return [
+            cell["id"]
+            for cell, digest in zip(code_cells, prefix_digests)
+            if digest in trusted_digests
+        ]
+
+    @staticmethod
+    def _validate_scope(scope):
+        """Validate and normalize a scope argument."""
+        if not isinstance(scope, str) or not scope:
+            msg = "scope must be a non-empty string."
+            raise ValueError(msg)
+        return scope
+
+    def _prepare_scoped_nb(self, nb):
+        """Validate the notebook and the store for a scoped operation."""
+        if not isinstance(self.store, SQLiteSignatureStore):
+            msg = (
+                "Scoped notebook signatures require an SQLite signature store; "
+                "configure NotebookNotary with a SQLite db_file."
+            )
+            raise ValueError(msg)
+        _validate_scoped_nb(nb)
+        return nb
+
+    def _mark_scoped_cells(self, nb, scope):
+        """Reset ``metadata.trusted`` on all code cells from scoped trust.
+
+        Trusted code cells are marked ``True`` and every other code cell
+        ``False``; non-code cells are left alone.
+        """
+        trusted_ids = set(self.trusted_cell_ids(nb, scope=scope))
+        for cell in nb["cells"]:
+            if cell["cell_type"] != "code":
+                continue
+            cell["metadata"]["trusted"] = cell["id"] in trusted_ids
+        return nb
 
     def mark_cells(self, nb, trusted):
         """Mark cells as trusted if the notebook's signature can be verified
