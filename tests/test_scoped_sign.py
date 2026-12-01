@@ -5,14 +5,18 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import sqlite3
 import threading
+from hmac import HMAC
 from pathlib import Path
 
 import pytest
 
 import nbformat
 from nbformat import NO_CONVERT, read, reads, sign
+from nbformat.v4.rwbase import rejoin_lines
 
 FIXTURE_DIR = Path(__file__).parent
 
@@ -497,3 +501,448 @@ class TestLegacyApiUnchanged:
         (n,) = notary.store.db.execute("SELECT COUNT(*) FROM nbscope_signatures").fetchone()
         assert n == 0
         notary.store.close()
+
+    def test_unscoped_signature_ignores_line_wrapping(self, notary, notebook):
+        # the legacy whole-notebook hash concatenates multiline content, so
+        # unscoped signatures never depended on the line wrapping
+        notary.sign(notebook)
+        rewrapped = rejoin_lines(copy.deepcopy(notebook))
+        assert notary.check_signature(rewrapped)
+        notary.unsign(rewrapped)
+        assert not notary.check_signature(notebook)
+
+
+def multiline_notebook():
+    """A valid 4.5 notebook using list-form multiline strings throughout."""
+    nb = nbformat.v4.new_notebook()
+    markdown = nbformat.v4.new_markdown_cell(["# Title\n", "intro\n"])
+    markdown["attachments"] = {
+        "file.txt": {
+            "text/plain": ["hello \n", "world"],
+            "application/json": {"keep": ["arrays", "as-is"]},
+        }
+    }
+    code = nbformat.v4.new_code_cell(["print('hi')\n", "print('there')\n"])
+    code.outputs = [
+        nbformat.v4.new_output("stream", name="stdout", text=["hi\n", "there\n"]),
+        nbformat.v4.new_output(
+            "execute_result",
+            data={"text/plain": ["<obj", "ect>"], "application/json": ["a", "b"]},
+            execution_count=1,
+        ),
+        nbformat.v4.new_output(
+            "display_data",
+            data={
+                "text/html": ["<b>", "</b>"],
+                "application/geo+json": {"type": "Point", "coordinates": [1, 2]},
+            },
+        ),
+    ]
+    nb.cells = [markdown, code, nbformat.v4.new_code_cell("x = 1")]
+    return nb
+
+
+def json_output_notebook(data, mimetype="application/json"):
+    """A one-cell 4.5 notebook whose execute_result carries ``data``."""
+    nb = nbformat.v4.new_notebook()
+    cell = nbformat.v4.new_code_cell("x = 1")
+    cell.outputs = [
+        nbformat.v4.new_output("execute_result", data={mimetype: data}, execution_count=1)
+    ]
+    nb.cells = [cell]
+    return nb
+
+
+def mime_data_variant(nb, mimetype, data):
+    """A copy of ``nb`` with one MIME value replaced in its output."""
+    variant = copy.deepcopy(nb)
+    variant.cells[0].outputs[0].data[mimetype] = data
+    return variant
+
+
+def legacy_scoped_digests(nb, secret, scope, algorithm="sha256"):
+    """Reimplementation of the scoped hashing from before multiline joining.
+
+    Cells are serialized exactly as stored; lists of lines are not joined.
+    This is what scoped signatures written by the previous version prove.
+    """
+
+    def canonical_cell(cell):
+        cell = dict(cell)
+        metadata = cell.get("metadata")
+        if isinstance(metadata, dict) and "trusted" in metadata:
+            cell["metadata"] = {key: value for key, value in metadata.items() if key != "trusted"}
+        return sign._canonical_json(cell)
+
+    hmac = HMAC(secret, digestmod=getattr(hashlib, algorithm))
+    hmac.update(sign._framed(b"nbformat-scoped-v1"))
+    hmac.update(sign._framed(scope))
+    hmac.update(sign._framed(sign._canonical_scoped_notebook(nb)))
+    prefix_digests = []
+    for cell in nb["cells"]:
+        hmac.update(sign._framed(canonical_cell(cell)))
+        if cell["cell_type"] == "code":
+            prefix_digests.append(hmac.copy().hexdigest())
+    return prefix_digests, hmac.hexdigest()
+
+
+def store_legacy_record(notary, nb, scope, secret=b"test-secret"):
+    """Store a scoped signature exactly as the pre-normalization version did."""
+    prefix_digests, digest = legacy_scoped_digests(nb, secret, scope)
+    notary.store.store_scope_signatures(scope, prefix_digests, digest, notary.algorithm)
+    return digest
+
+
+class TestMultilineNormalization:
+    def test_rewrapped_source_keeps_trust(self, notary, notebook, code_cell_ids):
+        notary.sign(notebook, scope=SCOPE)
+        # the same notebook as the read pipeline returns it: lines joined
+        rewrapped = rejoin_lines(copy.deepcopy(notebook))
+        assert notary.check_signature(rewrapped, scope=SCOPE)
+        assert notary.trusted_cell_ids(rewrapped, scope=SCOPE) == code_cell_ids
+
+    def test_sign_joined_check_split(self, notary, notebook, code_cell_ids):
+        joined = rejoin_lines(copy.deepcopy(notebook))
+        notary.sign(joined, scope=SCOPE)
+        assert notary.check_signature(notebook, scope=SCOPE)
+        assert notary.trusted_cell_ids(notebook, scope=SCOPE) == code_cell_ids
+
+    def test_source_split_variants_are_one_version(self, notary):
+        nb = nbformat.v4.new_notebook()
+        nb.cells = [nbformat.v4.new_code_cell(["a\n", "b\n", "c"])]
+        notary.sign(nb, scope=SCOPE)
+        for source in ("a\nb\nc", ["a\nb\nc"], ["a\n", "b\nc"], ["a", "\nb\n", "c"]):
+            variant = copy.deepcopy(nb)
+            variant.cells[0].source = source
+            assert notary.check_signature(variant, scope=SCOPE)
+            assert notary.trusted_cell_ids(variant, scope=SCOPE) == [nb.cells[0].id]
+
+    def test_stream_text_splitting(self, notary):
+        nb = multiline_notebook()
+        notary.sign(nb, scope=SCOPE)
+        variant = copy.deepcopy(nb)
+        variant.cells[1].outputs[0].text = "hi\nthere\n"
+        assert notary.check_signature(variant, scope=SCOPE)
+
+    def test_mime_data_splitting(self, notary):
+        nb = multiline_notebook()
+        notary.sign(nb, scope=SCOPE)
+        variant = copy.deepcopy(nb)
+        variant.cells[1].outputs[1].data["text/plain"] = "<object>"
+        variant.cells[1].outputs[2].data["text/html"] = "<b></b>"
+        assert notary.check_signature(variant, scope=SCOPE)
+
+    def test_attachment_splitting(self, notary):
+        nb = multiline_notebook()
+        notary.sign(nb, scope=SCOPE)
+        variant = copy.deepcopy(nb)
+        variant.cells[0].attachments["file.txt"]["text/plain"] = "hello \nworld"
+        assert notary.check_signature(variant, scope=SCOPE)
+
+    def test_empty_source_list_equals_empty_string(self, notary):
+        nb = nbformat.v4.new_notebook()
+        nb.cells = [nbformat.v4.new_code_cell([])]
+        notary.sign(nb, scope=SCOPE)
+        variant = copy.deepcopy(nb)
+        variant.cells[0].source = ""
+        assert notary.check_signature(variant, scope=SCOPE)
+
+    def test_same_content_signed_once_across_wrappings(self, notary, notebook):
+        notary.sign(notebook, scope=SCOPE)
+        notary.sign(rejoin_lines(copy.deepcopy(notebook)), scope=SCOPE)
+        (n,) = notary.store.db.execute(
+            "SELECT COUNT(*) FROM nbscope_signatures WHERE scope = ?", (SCOPE,)
+        ).fetchone()
+        assert n == 1
+
+    def test_error_traceback_is_a_genuine_list(self, notary):
+        nb = nbformat.v4.new_notebook()
+        cell = nbformat.v4.new_code_cell("boom")
+        cell.outputs = [
+            nbformat.v4.new_output(
+                "error", ename="ValueError", evalue="x", traceback=["line1", "line2"]
+            )
+        ]
+        nb.cells = [cell]
+        notary.sign(nb, scope=SCOPE)
+        changed = copy.deepcopy(nb)
+        changed.cells[0].outputs[0].traceback = ["line1line2"]
+        assert not notary.check_signature(changed, scope=SCOPE)
+        assert notary.trusted_cell_ids(changed, scope=SCOPE) == []
+
+    def test_json_mime_types_compare_json_values(self, notary):
+        nb = json_output_notebook(["a", "b"])
+        notary.sign(nb, scope=SCOPE)
+        # a JSON array and the concatenation of its elements are not the same
+        assert not notary.check_signature(
+            mime_data_variant(nb, "application/json", "ab"), scope=SCOPE
+        )
+        # array order is significant
+        assert not notary.check_signature(
+            mime_data_variant(nb, "application/json", ["b", "a"]), scope=SCOPE
+        )
+        # the identical JSON value still verifies
+        assert notary.check_signature(
+            mime_data_variant(nb, "application/json", ["a", "b"]), scope=SCOPE
+        )
+
+    def test_json_mime_object_key_order_is_ignored(self, notary):
+        nb = json_output_notebook({"a": 1, "b": [1, 2]})
+        notary.sign(nb, scope=SCOPE)
+        assert notary.check_signature(
+            mime_data_variant(nb, "application/json", {"b": [1, 2], "a": 1}), scope=SCOPE
+        )
+        assert not notary.check_signature(
+            mime_data_variant(nb, "application/json", {"a": 1, "b": [2, 1]}), scope=SCOPE
+        )
+
+    @pytest.mark.parametrize("mimetype", ["application/geo+json", "application/json"])
+    def test_json_suffix_mime_types_are_not_joined(self, notary, mimetype):
+        nb = json_output_notebook(["a", "b"], mimetype)
+        notary.sign(nb, scope=SCOPE)
+        assert notary.check_signature(mime_data_variant(nb, mimetype, ["a", "b"]), scope=SCOPE)
+        assert not notary.check_signature(mime_data_variant(nb, mimetype, "ab"), scope=SCOPE)
+
+    def test_non_json_mime_types_are_joined(self, notary):
+        nb = json_output_notebook(["a", "b"], "text/plain")
+        notary.sign(nb, scope=SCOPE)
+        assert notary.check_signature(mime_data_variant(nb, "text/plain", "ab"), scope=SCOPE)
+
+    def test_entry_points_do_not_mutate_notebook(self, notary):
+        nb = multiline_notebook()
+        snapshot = copy.deepcopy(nb)
+        notary.sign(nb, scope=SCOPE)
+        assert nb == snapshot
+        notary.check_signature(nb, scope=SCOPE)
+        assert nb == snapshot
+        notary.trusted_cell_ids(nb, scope=SCOPE)
+        assert nb == snapshot
+        notary.unsign(nb, scope=SCOPE)
+        assert nb == snapshot
+        assert json.dumps(nb, sort_keys=True) == json.dumps(snapshot, sort_keys=True)
+
+
+class TestLegacyScopedRecords:
+    def test_legacy_record_verifies_as_stored(self, notary, notebook, code_cell_ids):
+        store_legacy_record(notary, notebook, SCOPE)
+        assert notary.check_signature(notebook, scope=SCOPE)
+        assert notary.trusted_cell_ids(notebook, scope=SCOPE) == code_cell_ids
+
+    def test_legacy_record_verifies_joined_representation(self, notary, notebook, code_cell_ids):
+        # the record was written for the joined representation; the notebook
+        # at hand stores the same content as lists of lines
+        store_legacy_record(notary, rejoin_lines(copy.deepcopy(notebook)), SCOPE)
+        assert notary.check_signature(notebook, scope=SCOPE)
+        assert notary.trusted_cell_ids(notebook, scope=SCOPE) == code_cell_ids
+
+    def test_legacy_record_matching_neither_representation_does_not_count(
+        self, notary, notebook
+    ):
+        # the record proves the list-of-lines wrapping, so it cannot be
+        # verified from the joined notebook alone
+        store_legacy_record(notary, notebook, SCOPE)
+        joined = rejoin_lines(copy.deepcopy(notebook))
+        assert not notary.check_signature(joined, scope=SCOPE)
+        assert notary.trusted_cell_ids(joined, scope=SCOPE) == []
+
+    def test_legacy_records_are_scope_isolated(self, notary, notebook):
+        store_legacy_record(notary, notebook, SCOPE)
+        assert not notary.check_signature(notebook, scope=OTHER_SCOPE)
+        assert notary.trusted_cell_ids(notebook, scope=OTHER_SCOPE) == []
+
+    def test_unsign_removes_new_and_verifiable_legacy_together(self, notary, notebook):
+        notary.sign(notebook, scope=SCOPE)
+        store_legacy_record(notary, notebook, SCOPE)
+        (n,) = notary.store.db.execute("SELECT COUNT(*) FROM nbscope_signatures").fetchone()
+        assert n == 2
+
+        notary.unsign(notebook, scope=SCOPE)
+
+        (n,) = notary.store.db.execute("SELECT COUNT(*) FROM nbscope_signatures").fetchone()
+        assert n == 0
+        assert not notary.check_signature(notebook, scope=SCOPE)
+        assert notary.trusted_cell_ids(notebook, scope=SCOPE) == []
+
+    def test_unsign_keeps_legacy_record_matching_neither_representation(
+        self, notary, notebook, code_cell_ids
+    ):
+        store_legacy_record(notary, notebook, SCOPE)
+        joined = rejoin_lines(copy.deepcopy(notebook))
+        # the joined notebook cannot verify the list-wrapped legacy record,
+        # so unsigning it must leave that record alone
+        notary.unsign(joined, scope=SCOPE)
+        assert notary.check_signature(notebook, scope=SCOPE)
+        assert notary.trusted_cell_ids(notebook, scope=SCOPE) == code_cell_ids
+
+    def test_prefix_trust_combines_old_and_new_evidence(self, notary):
+        nb = nbformat.v4.new_notebook()
+        nb.cells = [
+            nbformat.v4.new_code_cell(["a = 1\n"]),
+            nbformat.v4.new_code_cell(["b = 2\n"]),
+        ]
+        first, second = [cell.id for cell in nb.cells]
+        store_legacy_record(notary, nb, SCOPE)
+
+        edited = copy.deepcopy(nb)
+        edited.cells[1].source = ["b = 3\n"]
+        notary.sign(edited, scope=SCOPE)
+
+        probe = copy.deepcopy(nb)
+        probe.cells[1].source = ["b = 4\n"]
+        # the first prefix is backed by both the legacy record (as stored)
+        # and the new record (joined); the second by neither
+        assert notary.trusted_cell_ids(probe, scope=SCOPE) == [first]
+
+        # removing the legacy record leaves the new record's prefix evidence
+        notary.unsign(nb, scope=SCOPE)
+        assert notary.trusted_cell_ids(probe, scope=SCOPE) == [first]
+        notary.unsign(edited, scope=SCOPE)
+        assert notary.trusted_cell_ids(probe, scope=SCOPE) == []
+        assert second not in notary.trusted_cell_ids(edited, scope=SCOPE)
+
+    def test_failed_unsign_removes_nothing(self, notary, notebook, monkeypatch):
+        notary.sign(notebook, scope=SCOPE)
+        store_legacy_record(notary, notebook, SCOPE)
+
+        class BombConnection:
+            def __init__(self, real):
+                self._real = real
+
+            def execute(self, sql, parameters=()):
+                if "DELETE FROM nbscope_prefixes" in sql:
+                    raise sqlite3.OperationalError("injected failure")
+                return self._real.execute(sql, parameters)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        monkeypatch.setattr(notary.store, "db", BombConnection(notary.store.db))
+        with pytest.raises(sqlite3.OperationalError):
+            notary.unsign(notebook, scope=SCOPE)
+        monkeypatch.undo()
+
+        # the transaction rolled back: both versions are still signed
+        (n,) = notary.store.db.execute("SELECT COUNT(*) FROM nbscope_signatures").fetchone()
+        assert n == 2
+        assert notary.check_signature(notebook, scope=SCOPE)
+
+        notary.unsign(notebook, scope=SCOPE)
+        assert not notary.check_signature(notebook, scope=SCOPE)
+
+
+class TestScopedReadLegacyEvidence:
+    def _notary(self, tmp_path):
+        return sign.NotebookNotary(db_file=str(tmp_path / "read-legacy.db"), secret=b"test-secret")
+
+    def test_read_verifies_legacy_record_from_file_as_stored(self, tmp_path):
+        notary = self._notary(tmp_path)
+        text = (FIXTURE_DIR / "test4.5.ipynb").read_text(encoding="utf8")
+        stored = nbformat.from_dict(json.loads(text))
+        store_legacy_record(notary, stored, SCOPE)
+
+        nb = reads(text, NO_CONVERT, notary=notary, scope=SCOPE)
+        assert all(cell.metadata.trusted is True for cell in nb.cells if cell.cell_type == "code")
+        # the returned content is still the usual joined representation
+        assert all(isinstance(cell.source, str) for cell in nb.cells)
+        notary.store.close()
+
+    def test_read_verifies_legacy_record_from_joined_form(self, tmp_path):
+        notary = self._notary(tmp_path)
+        text = (FIXTURE_DIR / "test4.5.ipynb").read_text(encoding="utf8")
+        store_legacy_record(notary, reads(text, NO_CONVERT), SCOPE)
+
+        nb = reads(text, NO_CONVERT, notary=notary, scope=SCOPE)
+        assert all(cell.metadata.trusted is True for cell in nb.cells if cell.cell_type == "code")
+        notary.store.close()
+
+    def test_read_ignores_legacy_record_matching_neither_form(self, tmp_path):
+        notary = self._notary(tmp_path)
+        text = (FIXTURE_DIR / "test4.5.ipynb").read_text(encoding="utf8")
+        stored = nbformat.from_dict(json.loads(text))
+        store_legacy_record(notary, stored, SCOPE)
+
+        # the file was rewritten with joined lines: the record of the
+        # list-of-lines wrapping can no longer be verified from it
+        joined_text = nbformat.writes(reads(text, NO_CONVERT), NO_CONVERT, split_lines=False)
+        nb = reads(joined_text, NO_CONVERT, notary=notary, scope=SCOPE)
+        assert all(cell.metadata.trusted is False for cell in nb.cells if cell.cell_type == "code")
+        notary.store.close()
+
+    def test_read_with_new_signature_survives_rewrapping(self, tmp_path):
+        notary = self._notary(tmp_path)
+        text = (FIXTURE_DIR / "test4.5.ipynb").read_text(encoding="utf8")
+        notary.sign(reads(text, NO_CONVERT), scope=SCOPE)
+
+        # re-save with a different line wrapping: trust must survive
+        rewrapped = nbformat.writes(reads(text, NO_CONVERT), NO_CONVERT, split_lines=False)
+        nb = reads(rewrapped, NO_CONVERT, notary=notary, scope=SCOPE)
+        assert all(cell.metadata.trusted is True for cell in nb.cells if cell.cell_type == "code")
+        assert notary.check_signature(nb, scope=SCOPE)
+        notary.store.close()
+
+    def test_read_marks_only_store_backed_cells(self, tmp_path):
+        notary = self._notary(tmp_path)
+        text = (FIXTURE_DIR / "test4.5.ipynb").read_text(encoding="utf8")
+        signed = reads(text, NO_CONVERT)
+        notary.sign(signed, scope=SCOPE)
+
+        edited = copy.deepcopy(signed)
+        edited.cells[-1].outputs = []
+        edited_text = nbformat.writes(edited, NO_CONVERT)
+        nb = reads(edited_text, NO_CONVERT, notary=notary, scope=SCOPE)
+        code_cells = [cell for cell in nb.cells if cell.cell_type == "code"]
+        assert [cell.metadata.trusted for cell in code_cells] == [True] * (
+            len(code_cells) - 1
+        ) + [False]
+        notary.store.close()
+
+
+class TestLegacyDatabaseCompatibility:
+    def test_pre_scoped_database_opens_and_works(self, tmp_path, notebook, code_cell_ids):
+        db_file = str(tmp_path / "old.db")
+        # a database as written before scoped signatures existed
+        conn = sqlite3.connect(db_file)
+        conn.execute(
+            """
+            CREATE TABLE nbsignatures
+            (
+                id integer PRIMARY KEY AUTOINCREMENT,
+                algorithm text,
+                signature text,
+                path text,
+                last_seen timestamp
+            )"""
+        )
+        conn.execute("CREATE INDEX algosig ON nbsignatures(algorithm, signature)")
+        conn.commit()
+        conn.close()
+
+        notary = sign.NotebookNotary(db_file=db_file, secret=b"test-secret")
+        # the unscoped API works on the old file, and scoped tables are added
+        notary.sign(notebook)
+        notary.sign(notebook, scope=SCOPE)
+        notary.store.close()
+
+        reopened = sign.NotebookNotary(db_file=db_file, secret=b"test-secret")
+        assert reopened.check_signature(notebook)
+        assert reopened.check_signature(notebook, scope=SCOPE)
+        assert reopened.trusted_cell_ids(notebook, scope=SCOPE) == code_cell_ids
+        reopened.store.close()
+
+    def test_legacy_records_survive_reopen(self, db_path, notebook, code_cell_ids):
+        first = sign.NotebookNotary(db_file=db_path, secret=b"test-secret")
+        store_legacy_record(first, notebook, SCOPE)
+        first.store.close()
+
+        reopened = sign.NotebookNotary(db_file=db_path, secret=b"test-secret")
+        assert reopened.check_signature(notebook, scope=SCOPE)
+        assert reopened.trusted_cell_ids(notebook, scope=SCOPE) == code_cell_ids
+        reopened.store.close()
+
+    def test_database_holds_only_digests_after_legacy_record(self, db_path, notebook):
+        notary = sign.NotebookNotary(db_file=db_path, secret=b"test-secret")
+        store_legacy_record(notary, notebook, SCOPE)
+        notary.store.close()
+        raw = Path(db_path).read_bytes()
+        assert b"hello" not in raw
+        assert b"Lorem ipsum" not in raw

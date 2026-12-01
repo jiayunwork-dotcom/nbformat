@@ -18,6 +18,18 @@
   instances. `nbformat.read` and `nbformat.reads` accept `notary` and `scope`
   keyword arguments to reset every code cell's `metadata.trusted` flag while
   reading.
+- Scoped signatures join multiline string lists (cell `source`, stream
+  output `text`, attachments and non-JSON MIME data of
+  `display_data`/`execute_result` outputs) before hashing, so re-saving a
+  notebook with a different line wrapping no longer loses trust.
+  `application/json` and `application/*+json` MIME data are compared as
+  JSON values, preserving array types and order. Existing databases open
+  without migration: signatures written before this normalization are still
+  verified against the notebook exactly as stored or joined, and reads with
+  `notary`/`scope` also honor records provable from the file as stored.
+  Unsigning removes the current signature for the notebook's content
+  together with any such older record it still verifies against,
+  atomically.
 
 ## 5.10.4
 

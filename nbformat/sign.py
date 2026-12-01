@@ -103,16 +103,21 @@ class SignatureStore:
         """
         raise NotImplementedError
 
-    def remove_scope_signature(self, scope, digest, algorithm):
-        """Remove a signed notebook version (and its prefixes) from a scope.
+    def remove_scope_signature(self, scope, digests, algorithm):
+        """Remove signed notebook versions (and their prefixes) from a scope.
 
-        Only the version with exactly this content is removed.
-        Should not raise if the version is not stored.
+        Every version whose digest is in ``digests`` is removed, together
+        with its trusted prefixes. The removal must be atomic: a failure
+        partway through leaves every version untouched. Digests that are
+        not stored are ignored.
         """
         raise NotImplementedError
 
-    def check_scope_signature(self, scope, digest, algorithm):
-        """Return True if a complete-notebook digest is signed for the scope."""
+    def check_scope_signature(self, scope, digests, algorithm):
+        """Return True if any of the complete-notebook digests is signed.
+
+        All digests are matched against a single state of the store.
+        """
         raise NotImplementedError
 
     def scope_prefix_digests(self, scope, prefix_digests, algorithm):
@@ -415,45 +420,72 @@ class SQLiteSignatureStore(SignatureStore, LoggingConfigurable):
                 ],
             )
 
-    def remove_scope_signature(self, scope, digest, algorithm):
-        """Remove one scoped notebook version and its prefixes.
+    def remove_scope_signature(self, scope, digests, algorithm):
+        """Remove scoped notebook versions and their prefixes.
 
-        Only the version with exactly this digest is affected; other signed
-        versions, including versions that share trusted prefixes, are kept.
-        Does not raise if the version is not stored.
+        Every stored version whose digest is in ``digests`` is removed in a
+        single serialized transaction, so a failure partway through removes
+        nothing and concurrent notaries can only observe the state before
+        or after the whole removal. Other signed versions, including
+        versions that share trusted prefixes, are kept. Digests that are
+        not stored are ignored.
         """
         if self.db is None:
             return
+        # Accept a single digest (the previous call shape) or an iterable.
+        if isinstance(digests, str):
+            digests = [digests]
+        digests = list(dict.fromkeys(digests))
+        if not digests:
+            return
+        # The placeholders are generated ``?`` marks only; no user-provided
+        # text ever enters the SQL string itself.
+        placeholders = ",".join("?" for _ in digests)
         with self._immediate_transaction():
-            row = self.db.execute(
-                """
+            rows = self.db.execute(
+                f"""
                 SELECT id FROM nbscope_signatures
-                WHERE scope = ? AND algorithm = ? AND signature = ?
-                """,
-                (scope, algorithm, digest),
-            ).fetchone()
-            if row is None:
+                WHERE scope = ? AND algorithm = ? AND signature IN ({placeholders})
+                """,  # noqa: S608
+                (scope, algorithm, *digests),
+            ).fetchall()
+            if not rows:
                 return
-            (signature_id,) = row
+            signature_ids = [row[0] for row in rows]
+            id_placeholders = ",".join("?" for _ in signature_ids)
             self.db.execute(
-                "DELETE FROM nbscope_prefixes WHERE signature_id = ?",
-                (signature_id,),
+                f"DELETE FROM nbscope_prefixes WHERE signature_id IN ({id_placeholders})",  # noqa: S608
+                signature_ids,
             )
             self.db.execute(
-                "DELETE FROM nbscope_signatures WHERE id = ?",
-                (signature_id,),
+                f"DELETE FROM nbscope_signatures WHERE id IN ({id_placeholders})",  # noqa: S608
+                signature_ids,
             )
 
-    def check_scope_signature(self, scope, digest, algorithm):
-        """Check whether a complete notebook version is signed in a scope."""
+    def check_scope_signature(self, scope, digests, algorithm):
+        """Check whether any of the given notebook versions is signed in a scope.
+
+        All digests are matched in a single query, so the answer always
+        reflects one consistent state of the store.
+        """
         if self.db is None:
             return False
+        # Accept a single digest (the previous call shape) or an iterable.
+        if isinstance(digests, str):
+            digests = [digests]
+        digests = list(dict.fromkeys(digests))
+        if not digests:
+            return False
+        # The placeholders are generated ``?`` marks only; no user-provided
+        # text ever enters the SQL string itself.
+        placeholders = ",".join("?" for _ in digests)
         row = self.db.execute(
-            """
+            f"""
             SELECT id FROM nbscope_signatures
-            WHERE scope = ? AND algorithm = ? AND signature = ?
-            """,
-            (scope, algorithm, digest),
+            WHERE scope = ? AND algorithm = ? AND signature IN ({placeholders})
+            LIMIT 1
+            """,  # noqa: S608
+            (scope, algorithm, *digests),
         ).fetchone()
         return row is not None
 
@@ -543,6 +575,121 @@ _SCOPE_IGNORED_METADATA = ("signature", "orig_nbformat", "orig_nbformat_minor")
 # characters from ``[a-zA-Z0-9-_]`` (see nbformat.v4.5.schema.json).
 _CELL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9-_]{1,64}$")
 
+# Mimetypes whose data is a JSON value rather than a multiline string:
+# ``application/json`` and every ``application/*+json`` type (see the
+# mimebundle definition in nbformat.v4.5.schema.json).
+_JSON_MIMETYPE_PATTERN = re.compile(r"^application/(.*\+)?json$")
+
+
+def _is_json_mimetype(mimetype):
+    """Whether data for ``mimetype`` is a JSON value, not a multiline string."""
+    return isinstance(mimetype, str) and _JSON_MIMETYPE_PATTERN.fullmatch(mimetype) is not None
+
+
+def _is_string_list(value):
+    """Whether ``value`` is a multiline string stored as a list of lines."""
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _join_mimebundle(bundle):
+    """Return a copy of a mimebundle with multiline string lists joined.
+
+    A list of lines and the text it concatenates to are the same content.
+    JSON mimetypes keep their original JSON value, which is never joined.
+    Returns ``None`` when no value needed joining.
+    """
+    if not isinstance(bundle, dict):
+        return None
+    joined_bundle = None
+    for mimetype, data in bundle.items():
+        if _is_json_mimetype(mimetype):
+            continue
+        if _is_string_list(data):
+            if joined_bundle is None:
+                joined_bundle = dict(bundle)
+            joined_bundle[mimetype] = "".join(data)
+    return joined_bundle
+
+
+def _join_attachments(attachments):
+    """Return a copy of an attachments mapping with joined MIME data.
+
+    Returns ``None`` when no attachment needed joining.
+    """
+    if not isinstance(attachments, dict):
+        return None
+    joined_attachments = None
+    for name, bundle in attachments.items():
+        joined_bundle = _join_mimebundle(bundle)
+        if joined_bundle is not None:
+            if joined_attachments is None:
+                joined_attachments = dict(attachments)
+            joined_attachments[name] = joined_bundle
+    return joined_attachments
+
+
+def _join_outputs(outputs):
+    """Return a copy of an output list with multiline string lists joined.
+
+    Only stream ``text`` and ``display_data``/``execute_result`` MIME data
+    are affected; everything else (including error tracebacks, which are
+    genuine lists) is left alone. Returns ``None`` when no output needed
+    joining.
+    """
+    if not isinstance(outputs, list):
+        return None
+    joined_outputs = None
+    for index, output in enumerate(outputs):
+        if not isinstance(output, dict):
+            continue
+        output_type = output.get("output_type")
+        joined_output = None
+        if output_type == "stream":
+            text = output.get("text")
+            if _is_string_list(text):
+                joined_output = dict(output)
+                joined_output["text"] = "".join(text)
+        elif output_type in ("display_data", "execute_result"):
+            joined_data = _join_mimebundle(output.get("data"))
+            if joined_data is not None:
+                joined_output = dict(output)
+                joined_output["data"] = joined_data
+        if joined_output is not None:
+            if joined_outputs is None:
+                joined_outputs = list(outputs)
+            joined_outputs[index] = joined_output
+    return joined_outputs
+
+
+def _join_cell_multiline(cell):
+    """Return ``cell`` with multiline string lists replaced by joined text.
+
+    A list of lines and the text it concatenates to are the same content:
+    the cell ``source``, stream output ``text``, attachments and non-JSON
+    MIME data of ``display_data``/``execute_result`` outputs are compared
+    after joining. JSON MIME types keep their original JSON value.
+
+    The cell is never mutated: the original object is returned when no
+    joining is needed, otherwise a copy holding the joined values (with
+    untouched substructures shared).
+    """
+    joined_cell = None
+    source = cell.get("source")
+    if _is_string_list(source):
+        joined_cell = dict(cell)
+        joined_cell["source"] = "".join(source)
+    joined_attachments = _join_attachments(cell.get("attachments"))
+    if joined_attachments is not None:
+        if joined_cell is None:
+            joined_cell = dict(cell)
+        joined_cell["attachments"] = joined_attachments
+    joined_outputs = _join_outputs(cell.get("outputs"))
+    if joined_outputs is not None:
+        if joined_cell is None:
+            joined_cell = dict(cell)
+        joined_cell["outputs"] = joined_outputs
+    return joined_cell if joined_cell is not None else cell
+
 
 def _canonical_json(obj):
     """Serialize a JSON-compatible object to canonical bytes.
@@ -564,14 +711,35 @@ def _framed(value):
     return len(payload).to_bytes(8, "big") + payload
 
 
-def _canonical_cell(cell):
-    """Canonical form of one cell, ignoring ``cell.metadata.trusted``."""
+def _serialize_cell(cell):
+    """Canonical JSON form of one cell, ignoring ``cell.metadata.trusted``."""
     cell = dict(cell)
     metadata = cell.get("metadata")
     if isinstance(metadata, dict) and "trusted" in metadata:
         metadata = {key: value for key, value in metadata.items() if key != "trusted"}
         cell["metadata"] = metadata
     return _canonical_json(cell)
+
+
+def _canonical_cell(cell):
+    """Canonical form of one cell for scoped signing.
+
+    Multiline string lists are joined first (see `_join_cell_multiline`):
+    a list of lines and the text it concatenates to are the same content.
+    ``cell.metadata.trusted`` is ignored.
+    """
+    return _serialize_cell(_join_cell_multiline(cell))
+
+
+def _legacy_canonical_cell(cell):
+    """Canonical form of one cell as recorded before multiline normalization.
+
+    Multiline strings are serialized exactly as they appear in the
+    notebook; lists of lines are not joined. Scoped signatures written
+    before multiline normalization was introduced can only be verified
+    against this form.
+    """
+    return _serialize_cell(cell)
 
 
 def _canonical_scoped_notebook(nb):
@@ -631,25 +799,60 @@ def _validate_scoped_nb(nb):
         raise ValueError(msg)
 
 
+class ScopedDigests(t.NamedTuple):
+    """Digests of a notebook for scoped trust, in both representations.
+
+    ``prefix_digests`` and ``digest`` cover the normalized representation
+    (multiline string lists joined) used for new signatures.
+    ``legacy_prefix_digests`` and ``legacy_digest`` cover the notebook
+    exactly as stored, matching scoped signatures written before multiline
+    normalization was introduced.
+    """
+
+    prefix_digests: list[str]
+    digest: str
+    legacy_prefix_digests: list[str]
+    legacy_digest: str
+
+
 def _compute_scoped_digests(nb, secret, digestmod, scope):
     """Compute the full-notebook digest and one digest per code cell.
 
-    The top-level content is hashed once, and each cell is canonicalized and
-    fed to the HMAC exactly once, so prefix digests are produced incrementally
+    Both representations are hashed in a single pass over the cells: the
+    normalized representation (multiline string lists joined) and the
+    legacy representation (content exactly as stored). The top-level
+    content is hashed once, and each cell is canonicalized and fed to each
+    HMAC chain exactly once, so prefix digests are produced incrementally
     without re-reading any cell content.
     """
     hmac = HMAC(secret, digestmod=digestmod)
-    hmac.update(_framed(b"nbformat-scoped-v1"))
-    hmac.update(_framed(scope))
-    hmac.update(_framed(_canonical_scoped_notebook(nb)))
+    legacy_hmac = HMAC(secret, digestmod=digestmod)
+    for chain in (hmac, legacy_hmac):
+        chain.update(_framed(b"nbformat-scoped-v1"))
+        chain.update(_framed(scope))
+        chain.update(_framed(_canonical_scoped_notebook(nb)))
 
     prefix_digests = []
+    legacy_prefix_digests = []
     for cell in nb["cells"]:
-        hmac.update(_framed(_canonical_cell(cell)))
+        joined_cell = _join_cell_multiline(cell)
+        framed = _framed(_canonical_cell(joined_cell))
+        hmac.update(framed)
+        if joined_cell is cell:
+            # No multiline lists: both representations are identical.
+            legacy_hmac.update(framed)
+        else:
+            legacy_hmac.update(_framed(_legacy_canonical_cell(cell)))
         if cell["cell_type"] == "code":
             prefix_digests.append(hmac.copy().hexdigest())
+            legacy_prefix_digests.append(legacy_hmac.copy().hexdigest())
 
-    return prefix_digests, hmac.hexdigest()
+    return ScopedDigests(
+        prefix_digests=prefix_digests,
+        digest=hmac.hexdigest(),
+        legacy_prefix_digests=legacy_prefix_digests,
+        legacy_digest=legacy_hmac.hexdigest(),
+    )
 
 
 class NotebookNotary(LoggingConfigurable):
@@ -787,12 +990,18 @@ class NotebookNotary(LoggingConfigurable):
         When ``scope`` is given, the notebook must be a valid nbformat 4.5
         notebook and the check is performed against the versions signed in
         that scope: the full notebook content must match a signed version.
+        Multiline string lists and the text they concatenate to are the
+        same content, so re-wrapping lines does not lose trust. Signatures
+        written before this normalization are also accepted when they match
+        the notebook exactly as stored.
         """
         if scope is not None:
             scope = self._validate_scope(scope)
             nb = self._prepare_scoped_nb(nb)
-            _, signature = _compute_scoped_digests(nb, self.secret, self.digestmod, scope)
-            return self.store.check_scope_signature(scope, signature, self.algorithm)
+            digests = _compute_scoped_digests(nb, self.secret, self.digestmod, scope)
+            return self.store.check_scope_signature(
+                scope, [digests.digest, digests.legacy_digest], self.algorithm
+            )
 
         if nb.nbformat < 3:
             return False
@@ -809,16 +1018,18 @@ class NotebookNotary(LoggingConfigurable):
         notebook. The complete version and the digest of every code-cell
         prefix (the top-level content plus all cells up to and including that
         cell) are stored for the scope, so that unchanged prefixes remain
-        trusted after later cells are edited. Signing the same version again
-        does not create a second record.
+        trusted after later cells are edited. Multiline string lists are
+        joined before hashing: a list of lines and the text it concatenates
+        to sign the same version. Signing the same version again does not
+        create a second record.
         """
         if scope is not None:
             scope = self._validate_scope(scope)
             nb = self._prepare_scoped_nb(nb)
-            prefix_digests, signature = _compute_scoped_digests(
-                nb, self.secret, self.digestmod, scope
+            digests = _compute_scoped_digests(nb, self.secret, self.digestmod, scope)
+            self.store.store_scope_signatures(
+                scope, digests.prefix_digests, digests.digest, self.algorithm
             )
-            self.store.store_scope_signatures(scope, prefix_digests, signature, self.algorithm)
             return
 
         if nb.nbformat < 3:
@@ -831,17 +1042,22 @@ class NotebookNotary(LoggingConfigurable):
 
         by removing its signature from the trusted database, if present.
 
-        When ``scope`` is given, only the signed version whose content is
-        identical to this notebook is removed. Other signed versions in the
-        scope, including versions that share trusted prefixes with this one,
-        are left untouched. If no such version exists the database is
-        unchanged.
+        When ``scope`` is given, the signed version of this exact content is
+        removed, together with any older signed version that this notebook
+        still verifies against (one written before multiline string lists
+        were joined for signing). Both are removed in a single transaction.
+        Other signed versions in the scope, including versions that share
+        trusted prefixes with this one, are left untouched, and prefixes
+        they still support remain trusted. If no matching version exists
+        the database is unchanged.
         """
         if scope is not None:
             scope = self._validate_scope(scope)
             nb = self._prepare_scoped_nb(nb)
-            _, signature = _compute_scoped_digests(nb, self.secret, self.digestmod, scope)
-            self.store.remove_scope_signature(scope, signature, self.algorithm)
+            digests = _compute_scoped_digests(nb, self.secret, self.digestmod, scope)
+            self.store.remove_scope_signature(
+                scope, [digests.digest, digests.legacy_digest], self.algorithm
+            )
             return
 
         signature = self.compute_signature(nb)
@@ -854,7 +1070,11 @@ class NotebookNotary(LoggingConfigurable):
         version in that scope has identical top-level (non-``cells``)
         content and identical cells from the beginning of the notebook up to
         and including that cell. Cells after an untrusted prefix can still be
-        trusted if another signed version supports their prefix.
+        trusted if another signed version supports their prefix. Multiline
+        string lists and the text they concatenate to are the same content;
+        prefixes signed before this normalization are honored when they
+        match the notebook exactly as stored. All evidence is looked up in
+        a single query, so the result reflects one state of the store.
 
         Parameters
         ----------
@@ -878,15 +1098,33 @@ class NotebookNotary(LoggingConfigurable):
         """
         scope = self._validate_scope(scope)
         nb = self._prepare_scoped_nb(nb)
-        prefix_digests, _ = _compute_scoped_digests(nb, self.secret, self.digestmod, scope)
-        trusted_digests = set(
-            self.store.scope_prefix_digests(scope, prefix_digests, self.algorithm)
-        )
-        code_cells = (cell for cell in nb["cells"] if cell["cell_type"] == "code")
+        return self._trusted_cell_ids(nb, scope)
+
+    def _trusted_cell_ids(self, nb, scope, stored_nb=None):
+        """Trusted code-cell ids, honoring every supported representation.
+
+        A prefix counts when its digest is backed by a signed version in
+        ``scope``, whether the signature was written with multiline string
+        lists joined (new signatures), or matches the notebook exactly as
+        stored (legacy signatures). ``stored_nb`` is the same notebook
+        exactly as stored on disk, before the read pipeline joined its
+        multiline strings; its legacy digests are additional evidence, so
+        legacy signatures provable from the file as stored still count.
+        All digests are looked up in a single query, so the result reflects
+        one state of the store.
+        """
+        digests = _compute_scoped_digests(nb, self.secret, self.digestmod, scope)
+        chains = [digests.prefix_digests, digests.legacy_prefix_digests]
+        if stored_nb is not None:
+            stored = _compute_scoped_digests(stored_nb, self.secret, self.digestmod, scope)
+            chains.append(stored.legacy_prefix_digests)
+        evidence = [digest for chain in chains for digest in chain]
+        trusted_digests = set(self.store.scope_prefix_digests(scope, evidence, self.algorithm))
+        code_cells = [cell for cell in nb["cells"] if cell["cell_type"] == "code"]
         return [
             cell["id"]
-            for cell, digest in zip(code_cells, prefix_digests)
-            if digest in trusted_digests
+            for index, cell in enumerate(code_cells)
+            if any(index < len(chain) and chain[index] in trusted_digests for chain in chains)
         ]
 
     @staticmethod
@@ -908,13 +1146,18 @@ class NotebookNotary(LoggingConfigurable):
         _validate_scoped_nb(nb)
         return nb
 
-    def _mark_scoped_cells(self, nb, scope):
+    def _mark_scoped_cells(self, nb, scope, stored_nb=None):
         """Reset ``metadata.trusted`` on all code cells from scoped trust.
 
         Trusted code cells are marked ``True`` and every other code cell
-        ``False``; non-code cells are left alone.
+        ``False``; non-code cells are left alone. ``stored_nb`` is the same
+        notebook exactly as stored on disk (before multiline strings were
+        joined while reading); legacy signatures provable from that
+        representation are honored as well.
         """
-        trusted_ids = set(self.trusted_cell_ids(nb, scope=scope))
+        scope = self._validate_scope(scope)
+        nb = self._prepare_scoped_nb(nb)
+        trusted_ids = set(self._trusted_cell_ids(nb, scope, stored_nb=stored_nb))
         for cell in nb["cells"]:
             if cell["cell_type"] != "code":
                 continue

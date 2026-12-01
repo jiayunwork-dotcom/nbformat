@@ -118,11 +118,46 @@ The top-level ``metadata.signature``, ``metadata.orig_nbformat`` and
 key order is ignored as well, while values, types and list order are
 significant.
 
+Multiline strings are compared after joining: a list of lines and the text
+it concatenates to are the same content. This applies to cell ``source``,
+stream output ``text``, attachments and the MIME data of
+``display_data``/``execute_result`` outputs, so re-saving a notebook with a
+different line wrapping does not lose trust. Data of the
+``application/json`` and ``application/*+json`` MIME types is compared as
+JSON values instead: arrays keep their type and order, and object key order
+is not significant. Signing the same content again, in any wrapping, still
+records a single version.
+
+Unsigning a notebook removes the current signature for its content together
+with any older record the notebook still verifies against, in a single
+transaction; versions signed for other content, and the prefixes they
+support, are left untouched.
+
 :func:`nbformat.read` and :func:`nbformat.reads` accept ``notary`` and
 ``scope`` keyword arguments. When both are given (only together, and only with
 ``as_version=nbformat.NO_CONVERT``), every code cell's ``metadata.trusted``
 flag is reset from the scope's signed versions: trusted cells are marked
 ``True`` and all other code cells ``False``.
+
+.. _scoped_signature_compatibility:
+
+Compatibility with older signature databases
+********************************************
+
+Existing SQLite databases open directly; no migration is needed, and the
+database still only stores HMAC digests, never notebook content.
+
+Scoped signatures written before multiline joining was introduced remain
+valid: a notebook verifies against such a record when its content matches
+either exactly as stored or after joining multiline strings. When reading
+with ``notary`` and ``scope``, the file's stored representation is checked
+as well, so records provable from the file itself still count. A record
+whose signed line wrapping no longer matches the notebook, and cannot be
+reproduced by joining, cannot be verified anymore; sign the notebook once
+with the current version to store a wrapping-independent signature.
+
+Signatures in the unscoped ``nbsignatures`` table are unaffected: the
+legacy whole-notebook hash never depended on line wrapping.
 
 .. _pluggable_signature_store:
 

@@ -91,6 +91,8 @@ def reads(s, as_version, capture_validation_error=None, **kwargs):
         Non-empty trust scope. When given together with ``notary``, every code
         cell's ``metadata.trusted`` is reset from the signed versions recorded
         for the scope: trusted cells are marked ``True``, all others ``False``.
+        Signatures written before multiline string lists were joined for
+        signing are verified against the file exactly as stored.
 
     Returns
     -------
@@ -127,7 +129,13 @@ def reads(s, as_version, capture_validation_error=None, **kwargs):
         if isinstance(capture_validation_error, dict):
             capture_validation_error["ValidationError"] = e
     if notary is not None:
-        nb = notary._mark_scoped_cells(nb, scope)
+        # The read pipeline joins multiline string lists, but signatures
+        # written before that normalization may only be provable from the
+        # notebook exactly as stored. Digest the raw document as well, so
+        # legacy signatures evidenced by the file itself still count. The
+        # returned notebook keeps the usual joined content.
+        stored_nb = reader.parse_json(s)
+        nb = notary._mark_scoped_cells(nb, scope, stored_nb=stored_nb)
     return nb
 
 
@@ -195,6 +203,8 @@ def read(fp, as_version, capture_validation_error=None, **kwargs):
         Non-empty trust scope. When given together with ``notary``, every code
         cell's ``metadata.trusted`` is reset from the signed versions recorded
         for the scope: trusted cells are marked ``True``, all others ``False``.
+        Signatures written before multiline string lists were joined for
+        signing are verified against the file exactly as stored.
 
     Returns
     -------
